@@ -1,0 +1,81 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Trasy i wyciągi z OpenStreetMap pobierane są tu, na serwerze GitHuba (ma internet),
+      # i wbudowywane w aplikację jako Resources/overpass.json - telefon nie musi już nic pobierać.
+      - name: Download OSM ski data (Madonna di Campiglio / Folgarida-Marilleva)
+        run: |
+          mkdir -p Resources
+          cat > query.txt <<'EOF'
+          [out:json][timeout:120];
+          (
+            way["piste:type"="downhill"](46.15,10.70,46.40,10.95);
+            way["aerialway"~"^(chair_lift|gondola|cable_car|mixed_lift|drag_lift|t-bar|j-bar|platter|magic_carpet|rope_tow)$"](46.15,10.70,46.40,10.95);
+          );
+          out tags geom;
+          EOF
+          ok=0
+          for round in 1 2 3; do
+            for ep in \
+              https://overpass-api.de/api/interpreter \
+              https://z.overpass-api.de/api/interpreter \
+              https://lz4.overpass-api.de/api/interpreter \
+              https://overpass.private.coffee/api/interpreter \
+              https://overpass.kumi.systems/api/interpreter ; do
+              echo "Proba (runda $round): $ep"
+              if curl -sS -m 150 -A "SkiTracker-build/1.0" --data-urlencode "data@query.txt" "$ep" -o Resources/overpass.json \
+                 && jq -e '.elements | length > 20' Resources/overpass.json > /dev/null 2>&1; then
+                ok=1; break 2
+              fi
+              sleep 5
+            done
+          done
+          if [ "$ok" = "1" ]; then
+            echo "Pobrano elementow: $(jq '.elements | length' Resources/overpass.json)"
+            echo "Tras: $(jq '[.elements[] | select(.tags["piste:type"]=="downhill")] | length' Resources/overpass.json)"
+            echo "Wyciagow: $(jq '[.elements[] | select(.tags.aerialway)] | length' Resources/overpass.json)"
+          else
+            rm -f Resources/overpass.json
+            echo "::warning::Nie udalo sie pobrac danych OSM - aplikacja pobierze je sama na telefonie."
+          fi
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project SkiTracker.xcodeproj \
+            -scheme SkiTracker \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/SkiTracker.app Payload/
+          zip -r SkiTracker.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkiTracker-ipa
+          path: SkiTracker.ipa
